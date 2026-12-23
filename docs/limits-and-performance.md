@@ -1,97 +1,95 @@
 # Limits & Performance — the numbers
 
-Measured on macOS 27.0 (`26A5425a`), `FoundationModels` 2.0.68, Apple silicon
-laptop, on-device `system` tier, 2026-09-06. Absolute timings
-are hardware-specific; the shapes and the hard limits are not.
+Measured on macOS 27.3.1 (`26C91`), `FoundationModels` 2.2.12, Apple silicon
+laptop, on-device `system` model, 2026-12-22. Absolute timings are hardware-specific; the
+hard limits are not.
 
-> **Changed on 2.0.68:** the hidden system-prompt overhead fell from ~202 tokens to
-> **~54**, which buys back ~150 tokens of usable context. The 8,132-token prompt
-> ceiling is unchanged.
+> **Correction.** The previous edition gave a limit of 8,132 prompt tokens and said the
+> answer didn't count against it. That test relied on `max_tokens`, which the server
+> ignores. On this build the prompt and the answer share 8,192 tokens, and an answer that
+> runs over is an **error**, not a shorter answer.
 
 ---
 
-## 1. Context window: ~8,192 tokens, and ~54 are already spent
-
-There is a hard **prompt-side** ceiling.
+## 1. Context window: 8,192 tokens, shared by prompt and answer
 
 | Measurement | Value |
 |---|---|
-| Largest accepted `prompt_tokens` | **8,132** (8,114 accepted / 8,135 rejected in a fresh binary search) |
-| Smallest rejected | 8,133+ |
-| Fixed system-prompt overhead | **~54 tokens** (was ~202 on 2.0.62) |
-| Usable for your own content | **~8,078 tokens** |
-| Implied model context | **8,192** (8,132 accepted + ~60 reserved) |
+| Model context | **8,192** tokens (also shown in `fm chat`'s status line) |
+| Largest accepted `prompt_tokens` | **8,191**, with `max_completion_tokens: 1` (one more word was rejected) |
+| Fixed system-prompt overhead | **~54 tokens** |
 
-Overflow is a clean error, not a silent truncation:
+Without an output cap, the room left for the answer decides whether a request succeeds:
+
+| Prompt | Asked for | Result |
+|---:|---|---|
+| 8,166 | "OK" | ✅ 3 tokens |
+| 8,191 | "OK" | ❌ 500 |
+| 7,975 | a 600-word essay | ❌ 500 after 24 s, **no text returned** |
+| 7,975 | the same essay, `max_completion_tokens: 100` | ✅ 100 tokens |
+
+The third row is the expensive mistake: the model works for the whole time, reaches
+8,192, and you lose everything it wrote. For long prompts through `fm serve`, set
+`max_completion_tokens` so that prompt plus cap stays under 8,192. The CLI has no such
+option, so leave room there instead.
+
+An oversized prompt is a clean error, not a silent truncation:
 
 ```console
 $ printf '%s' "$(python3 -c "print(' '.join(['word%d'%i for i in range(2000)]))")" | fm respond
 Error: The session's transcript exceeded the model's context size.
 ```
 
-Note that `fm count-tokens` does **not** clamp — it happily reports 43,299 for an
-oversized prompt. The ceiling is enforced at session-build time, not at tokenization.
+`fm count-tokens` does **not** clamp — it reports 8,891 for that same prompt, so you can
+use it to check first.
 
 The overhead is directly visible through `fm serve`: a **one-word** prompt reports
-`prompt_tokens: 56` where the raw content is 2 tokens. On 2.0.62 the same probe
-reported 204. Whatever `fm` prepends — a system prompt, tool scaffolding, or
-both — got roughly 150 tokens shorter, and you still pay for it on every call.
-
-### The budget is not shared with generation
-
-Setting `max_tokens: 1` does **not** buy you a larger prompt. The ceiling sits at
-8,132 prompt tokens regardless:
-
-| `max_tokens` | Max accepted `prompt_tokens` |
-|---|---|
-| unset | 8,132 |
-| `1` | 8,132 |
-
-So the check is a prompt-side gate, not a `prompt + completion` budget. (`max_tokens`
-is ignored entirely — see [`serve-api.md` §3](serve-api.md).)
+`prompt_tokens: 56` where the raw content is 2 tokens. You pay for it on every call.
 
 ### What this means in practice
 
-Roughly **6,000 words** of English, or about 12 pages. Enough for a long document,
-not enough for a codebase. For anything larger you must chunk — and each chunk pays
-the ~54-token overhead again. That penalty is now small enough that chunk size is
-governed by prefill cost rather than framing waste; 1,500–3,000 tokens remains the
-sensible range.
+Roughly **6,000 words** of English, minus the length of the answer you want. Enough for
+a long document, not enough for a codebase. For anything larger you must chunk;
+1,500–3,000 tokens per chunk is a sensible range, because prefill slows down as prompts
+grow.
+
+### Images
+
+| Image | Added tokens |
+|---|---:|
+| 256×256 | 67 |
+| 640×320 | 131 |
+| 3000×2000 | 131 |
 
 ---
 
 ## 2. Latency and throughput
 
-### Generation
+> **These timings are pessimistic.** Two 3D renders were using most of the CPU during the
+> run (load average about 75). The September numbers came from macOS 27.0 on
+> the same laptop. The difference may be the load, the build, or both, so don't read it
+> as a slowdown.
 
-| Metric | Value (2.0.68) | Was (2.0.62) |
+| Metric | 2.2.12, busy machine | 2.0.68, September |
 |---|---|---|
-| Generation rate | **~42–46 tokens/s** | ~47 tokens/s |
-| Fixed per-request overhead | **~0.3 s** | ~0.6 s |
-| Short greedy completion, warm | **0.26–0.30 s** | 0.37 s |
+| Generation rate | 33–36 tokens/s | 42–46 tokens/s |
+| "Reply with only OK", warm, over HTTP | 0.29–0.31 s | — |
+| Short greedy completion, warm, CLI | 0.41–0.47 s | 0.26–0.30 s |
 
-Measured over three 200-word generations through `fm serve`: 41.9 / 44.6 / 45.7
-tok/s. Same order as the previous build (2.0.62) on the same machine; not a controlled comparison.
+Time to the first token as the prompt grows, two runs each:
 
-### Prefill scales, then degrades
-
-Wall-clock for a fixed 3-token reply at increasing prompt sizes:
-
-| `prompt_tokens` | Wall | Effective prefill |
+| `prompt_tokens` | First token | Effective prefill |
 |---:|---:|---:|
-| 211 | 0.40 s | — (overhead-dominated) |
-| 948 | 0.80 s | ~1,900 tok/s |
-| 2,600 | 2.26 s | ~1,330 tok/s |
-| 4,283 | 4.67 s | ~980 tok/s |
-| 6,424 | 6.72 s | ~1,000 tok/s |
+| 219 | 0.39 / 0.44 s | — (overhead-dominated) |
+| 969 | 0.93 / 0.96 s | ~1,030 tok/s |
+| 2,569 | 2.50 / 2.49 s | ~1,030 tok/s |
+| 4,269 | 4.66 / 4.58 s | ~925 tok/s |
+| 6,469 | 9.16 / 9.19 s | ~705 tok/s |
+| 7,975 | 13.3 s (one run) | ~600 tok/s |
 
-Prefill starts fast and settles to ~1,000 tok/s past ~4,000 tokens — the quadratic
-attention cost becoming visible. **A near-full-context request costs ~7 seconds
-before the first token appears.**
-
-Practical consequence: at ~1,000–1,900 tok/s prefill against ~44 tok/s generation, prompt
-size dominates total latency for anything but the shortest inputs. Trimming context
-buys far more than trimming output.
+In September, 6,424 tokens took 6.7 s. Either way the shape is the same: prefill slows
+down as the prompt grows, so prompt size dominates latency for anything but short inputs.
+Trimming context buys far more than trimming output.
 
 ---
 
@@ -100,46 +98,41 @@ buys far more than trimming output.
 | Setting | Behavior |
 |---|---|
 | `--greedy` (CLI) | deterministic |
-| `temperature: 0.0` (serve) | deterministic — 5/5 identical outputs |
-| `temperature: 1.0` / `2.0` | varies |
+| `temperature: 0` (serve) | identical in 3/3 runs |
+| `seed` with `temperature: 1` (serve) | identical in 3/3 runs with the same seed |
+| `top_p: 0.01` with `temperature: 2` (serve) | identical in 3/3 runs |
+| No sampling parameters | varies |
 
-Determinism at `temperature: 0.0` is genuine and worth relying on for extraction
-pipelines. Combine with `--schema` for output that is fixed in both shape and
-content ([`guided-generation.md`](guided-generation.md)).
+Expect different text after an OS update: the model itself changes. For reproducible
+extraction, combine a fixed setting with a schema
+([`guided-generation.md`](guided-generation.md)).
 
 ---
 
-## 4. Quotas: none
+## 4. Quotas
 
-There is **no quota, no rate limit, and no token cost** on the on-device tier. The
-only budget is wall-clock.
+The on-device model has no quota and no token cost. The only budget is wall-clock.
 
-Quota accounting used to exist for the cloud tier via `fm quota-usage`. That
-command was **removed on 2.0.68** along with the `pcc` tier, so `fm` can no longer
-report cloud quota at all.
-
-With one tier left, `fm available` exits `0` on a healthy host and the old advice
-about chaining probes with `;` rather than `&&` no longer applies:
-
-| Situation | Exit |
-|---|---|
-| Success | `0` |
-| Runtime / validation error | `1` |
-| Argument-parser rejection (`--model pcc`) | `64` |
+`pcc` does have a quota. On the test account it was used up after four short prompts and
+reset about five hours later. `fm quota-usage --model pcc` shows the state and the reset
+time, but not how much is left. Details:
+[CLI reference](cli-reference.md#pcc-needs-the-terminal-app-and-keyboard-input).
 
 ---
 
 ## 5. Guardrails
 
-Blocked output surfaces as `[Content blocked by safety guardrails.]`.
+Over HTTP, a triggered guardrail is a 500 with
+`The model's safety guardrails were triggered.` It can misfire: about 8,000 repetitions
+of the word "cat" set it off. The CLI text recorded on 2.0.68,
+`[Content blocked by safety guardrails.]`, was not seen again on this build.
 
-Two levels are reachable:
+Two levels are reachable from the CLI:
 
 | Level | Status |
 |---|---|
 | `default` | ✅ |
 | `permissive-content-transformations` | ✅ intended for rewrite/transform tasks over user-supplied text |
-
 
 ---
 
@@ -147,13 +140,12 @@ Two levels are reachable:
 
 | | |
 |---|---|
-| Context | 8,192 tokens; **8,132** max prompt; **~54** fixed overhead |
-| Usable input | ~8,078 tokens ≈ 6,000 words |
-| Generation | ~42–46 tok/s |
-| Prefill | ~1,900 tok/s (small) → ~1,000 tok/s (at ceiling) |
-| Near-full-context prefill | ~7 s to first token |
+| Context | 8,192 tokens, prompt and answer together; ~54 fixed overhead |
+| Running over | 500 error, output lost |
+| Generation | 33–36 tok/s on a busy machine (42–46 in September) |
+| Near-full prompt | 9–13 s to the first token on a busy machine |
 | Per-request floor | ~0.3 s |
-| `max_tokens` | ignored |
+| Capping output | `max_completion_tokens` works; `max_tokens` is ignored |
 | `stop` / `n` / `reasoning_effort` | rejected (400) |
-| `temperature` | honored; `0.0` deterministic |
+| `temperature`, `top_p`, `seed` | honored |
 | Quota / cost (on-device) | none |
